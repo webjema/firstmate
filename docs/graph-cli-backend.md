@@ -267,6 +267,18 @@ The `optiroq` entry above is still the one to watch, because nothing in this fix
 The lesson layered on the first: a verification that cannot pass is not a verification, it is a permanent alarm.
 Making a failure loud is necessary and is not the same as making the success reachable, and the gap between the two is easy to mistake for done.
 
+## Incident: the wiped graph, 2026-11-21 to 2026-11-29
+
+Every `optiroq` refresh from the pipeline closeout failed from 2026-11-21, and from 2026-11-26 22:10 every one printed `graph skipped: not found in the graph`.
+The cause was the 60s reindex bound: on the 58,268-node clone with the box loaded, an incremental refresh spent 58-67s in its passes alone (`pass.timing` lines in `~/.cache/codebase-memory-mcp/logs/.worker-*.log`), so `timeout(1)` killed it before the final `gbuf.dump`.
+A killed incremental run left the database corrupt, and the binary renamed it `optiroq.db.corrupt` on 2026-11-23.
+The next full run logged `pipeline.route path=reindex action=deleting_old_db`, was killed the same way, and left `optiroq.db` with no nodes and no project row.
+The skip rule then skipped it on every merge.
+
+`bin/fm-graph-lib.sh` now snapshots the database before each refresh and restores it on any failure, and `bin/fm-graph-reindex.sh` re-indexes a project whose database file the cache still holds but whose row is gone.
+The reindex bound is 105s, inside the 120s the closeout gives the whole script.
+The one run that restored the graph took 99s end to end and reported 60,784 nodes.
+
 ## Re-verifying after a binary update
 
 Run `bin/fm-test.sh tests/fm-graph.test.sh`.

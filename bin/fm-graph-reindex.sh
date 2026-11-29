@@ -36,6 +36,11 @@
 # know is skipped, never indexed: a first index of a large repo is slow, and
 # choosing to index a project is a decision, not a side effect of a merge. Index
 # it once by hand (or over MCP) and every later merge refreshes it from here.
+# "Holds" includes a project whose row is gone but whose database file the graph
+# cache still keeps under the directory's name, with no entry of that name left:
+# that project was opted in and a failed refresh lost its row, so it is re-indexed
+# under that name, not skipped. A live entry of that name is another clone's.
+# A failed refresh cannot lose a graph: bin/fm-graph-lib.sh restores it.
 #
 # The graph contract itself - binary resolution, call bounding, output parsing,
 # the mode knob, and the never-write-into-a-clone rule - lives in
@@ -117,8 +122,12 @@ if [ "$LOOKUP" -eq 2 ]; then
   echo "$LABEL: graph skipped: could not read the graph's project list: $(cause)" >&2
   exit 0
 elif [ "$LOOKUP" -ne 0 ]; then
-  echo "$LABEL: graph skipped: not found in the graph (index it once to opt in to refreshes)" >&2
-  exit 0
+  if ! fm_graph_held_before "$LABEL"; then
+    echo "$LABEL: graph skipped: not found in the graph (index it once to opt in to refreshes)" >&2
+    exit 0
+  fi
+  NAME=$LABEL
+  echo "$LABEL: graph lost its project row; re-indexing it as '$NAME'" >&2
 fi
 
 # Gated only for a clone of its own (not a plain dir that git resolves to an

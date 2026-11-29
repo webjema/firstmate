@@ -30,8 +30,18 @@
 # name the lookup returned and still verifies the landing from the response, which
 # is also what makes a binary that ignores `name` fail loudly instead of quietly
 # refreshing some other entry. Alone among these, `name` can CREATE an entry, so it
-# is only ever passed a name fm_graph_project_for_path just read back out of the
-# graph - never one derived from a path or a caller's argument.
+# is only ever passed a name the graph itself records: one fm_graph_project_for_path
+# just read back out of list_projects, or the name of a database file the graph
+# cache still holds (fm_graph_held_before) - never one derived from a path or a
+# caller's argument.
+#
+# A FULL INDEX DELETES THE PROJECT'S DATABASE FIRST (0.9.0 logs
+# `pipeline.route path=reindex action=deleting_old_db`), and a killed incremental
+# run can leave it corrupt (the binary then renames it `<name>.db.corrupt`). So a
+# refresh cut short by its timeout used to leave an empty graph, and the empty
+# graph then had no project row for the lookup to find. fm_graph_reindex therefore
+# snapshots the database before the call and restores it on any failure; the
+# database lives at $CBM_CACHE_DIR/<name>.db, default ~/.cache/codebase-memory-mcp.
 #
 # The binary logs `level=info msg=... ` lines on stderr and prints its JSON payload
 # on stdout, but nothing in the contract promises the payload starts at the first
@@ -124,10 +134,65 @@ fm_graph_mode() {
 # Seconds a single CLI call may take before it is killed. Two bounds because the
 # two callers have very different budgets: a lookup sits in front of a brief
 # scaffold, a reindex does real work. Measured: list_projects 0.12-0.16s; on a
-# 14,735-node clone, cold index 4.0s and incremental reindex after a merge-sized
-# change 0.1-4.4s. Both defaults are ample headroom rather than working limits.
+# 14,735-node clone, cold index 4.0s. On the 58,268-node optiroq clone with the box
+# loaded, an incremental reindex spent 58-67s in its passes alone, so the old 60s
+# bound killed every refresh. The reindex bound stays under the 120s the
+# optiroq-workstation pipeline closeout gives this whole script: that caller kills
+# only the script, so a bound past its budget would orphan the CLI and skip the
+# restore fm_graph_reindex owes the graph.
 fm_graph_lookup_timeout() { printf '%s\n' "${FM_GRAPH_LOOKUP_TIMEOUT_SECS:-10}"; }
-fm_graph_reindex_timeout() { printf '%s\n' "${FM_GRAPH_REINDEX_TIMEOUT_SECS:-60}"; }
+fm_graph_reindex_timeout() { printf '%s\n' "${FM_GRAPH_REINDEX_TIMEOUT_SECS:-105}"; }
+
+# --- the graph's own files --------------------------------------------------
+
+# The directory the binary keeps one SQLite database per project in.
+fm_graph_cache_dir() { printf '%s\n' "${CBM_CACHE_DIR:-$HOME/.cache/codebase-memory-mcp}"; }
+
+# fm_graph_held_before <name>: true when the graph cache holds a database for
+# <name> but list_projects holds no entry by that name. The binary never deletes
+# that file on a failed index, so it outlives a wiped project row and marks a
+# project the graph indexed before. An entry that still exists by that name
+# belongs to some other clone with the same basename, and is never taken over.
+fm_graph_held_before() {
+  local json
+  [ -n "${1:-}" ] && [ -f "$(fm_graph_cache_dir)/$1.db" ] || return 1
+  json=$(fm_graph_call "$(fm_graph_lookup_timeout)" list_projects) || return 1
+  printf '%s\n' "$json" | jq -e --arg n "$1" '[.projects[]? | select(.name == $n)] | length == 0' >/dev/null 2>&1
+}
+
+# fm_graph_snapshot <name>: copy <name>'s database (and a non-empty WAL) aside as
+# <name>.db.fm-prev/, so fm_graph_restore can put it back. A snapshot left by a
+# run that was killed before it could restore or clear it is KEPT, not refreshed:
+# the database beside it is the one that run may have wiped.
+fm_graph_snapshot() {
+  local db prev
+  db="$(fm_graph_cache_dir)/$1.db"
+  prev="$db.fm-prev"
+  [ -f "$db" ] || return 0
+  [ ! -d "$prev" ] || return 0
+  rm -rf "$prev.tmp"
+  mkdir "$prev.tmp" && cp -p "$db" "$prev.tmp/db" \
+    && { [ ! -s "$db-wal" ] || cp -p "$db-wal" "$prev.tmp/db-wal"; } \
+    && mv "$prev.tmp" "$prev" && return 0
+  rm -rf "$prev.tmp"
+  return 1
+}
+
+# fm_graph_restore <name>: put the snapshot back in place of whatever the failed
+# call left. The stale -shm goes too: it indexes a WAL that no longer exists.
+fm_graph_restore() {
+  local db prev
+  db="$(fm_graph_cache_dir)/$1.db"
+  prev="$db.fm-prev"
+  [ -d "$prev" ] || return 0
+  rm -f "$db" "$db-wal" "$db-shm"
+  mv "$prev/db" "$db" || return 1
+  [ ! -f "$prev/db-wal" ] || mv "$prev/db-wal" "$db-wal" || return 1
+  rm -rf "$prev"
+}
+
+# fm_graph_drop_snapshot <name>: the refresh succeeded, so the snapshot is stale.
+fm_graph_drop_snapshot() { rm -rf "$(fm_graph_cache_dir)/$1.db.fm-prev"; }
 
 # --- naming the cause of a failure ------------------------------------------
 
@@ -252,7 +317,7 @@ fm_graph_project_for_path() {
 # project is a landing nothing verified, and a green line for one is the unearned
 # reassurance both of docs/graph-cli-backend.md's incidents are about.
 fm_graph_reindex() {
-  local dir=$1 name=$2 abs mode args json status project nodes
+  local dir=$1 name=$2 abs mode args json nodes
   mode=$(fm_graph_mode)
   [ "$mode" != off ] || return 1
   # Enforced here rather than trusted to the caller: an empty name is not "refresh
@@ -272,7 +337,25 @@ fm_graph_reindex() {
     fm_graph_note_error "could not build the index_repository arguments"
     return 1
   fi
-  json=$(fm_graph_call "$(fm_graph_reindex_timeout)" index_repository "$args") || return 1
+  if ! fm_graph_snapshot "$name"; then
+    fm_graph_note_error "could not snapshot the graph database for '$name' in $(fm_graph_cache_dir), so a failed refresh could wipe it"
+    return 1
+  fi
+  if ! json=$(fm_graph_call "$(fm_graph_reindex_timeout)" index_repository "$args") \
+      || ! nodes=$(fm_graph_check_landing "$json" "$name"); then
+    if ! fm_graph_restore "$name"; then
+      fm_graph_note_error "$(cat "${FM_GRAPH_ERR_FILE:-/dev/null}" 2>/dev/null); and the snapshot could not be put back, so it is kept at $(fm_graph_cache_dir)/$name.db.fm-prev"
+    fi
+    return 1
+  fi
+  fm_graph_drop_snapshot "$name"
+  printf '%s\n' "$nodes"
+}
+
+# fm_graph_check_landing <json> <name>: echo the node count when the response
+# proves the refresh landed on <name>; otherwise note why and return 1.
+fm_graph_check_landing() {
+  local json=$1 name=$2 status project nodes
   status=$(printf '%s\n' "$json" | jq -r '.status // empty' 2>/dev/null)
   if [ "$status" != indexed ]; then
     fm_graph_note_error "index_repository reported status='${status:-none}'$(
