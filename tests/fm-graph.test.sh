@@ -51,6 +51,7 @@ new_case() {
 run_reindex() {
   local home=$1 arg=$2
   FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_GRAPH_CLI="${FM_GRAPH_CLI_OVERRIDE:-$STUB}" \
+    CBM_CACHE_DIR="${CBM_CACHE_DIR:-$home/cache}" \
     "$ROOT/bin/fm-graph-reindex.sh" "$arg" 2> "$home/stderr.log"
 }
 
@@ -218,6 +219,39 @@ test_unindexed_project_is_skipped_not_indexed() {
   assert_grep "not found in the graph" "$home/stderr.log" "an unindexed project must warn on stderr"
   assert_no_grep "index_repository" "$log" "an unindexed project must never be indexed as a side effect"
   pass "fm-graph-reindex.sh: skips (never indexes) a project the graph does not hold"
+}
+
+# 0.9.0's full index deletes the project's database before it rebuilds it, so a
+# refresh killed by its timeout left optiroq with an empty graph and no project
+# row, and the skip rule above then skipped it on every later merge.
+test_failed_refresh_keeps_the_prior_graph() {
+  local home repo out code
+  read -r home repo <<<"$(new_case)"
+  mkdir -p "$home/cache"
+  printf 'prior graph\n' > "$home/cache/kept.db"
+  fm_graph_stub_projects "$home/projects.json" kept "$repo"
+  out=$(FM_STUB_PROJECTS="$home/projects.json" FM_STUB_INDEX_WIPE=1 FM_STUB_FAIL=index_repository \
+    run_reindex "$home" "$repo"); code=$?
+  expect_code 0 "$code" "a failed refresh must not fail the caller"
+  assert_not_contains "$out" "graph refreshed" "a failed refresh must not report success"
+  [ "$(cat "$home/cache/kept.db")" = "prior graph" ] \
+    || fail "a failed refresh must leave the prior graph database intact"
+  pass "fm-graph-reindex.sh: a failed refresh restores the graph it was refreshing"
+}
+
+# The already-wiped case: the database file outlives the project row, and marks a
+# project that was opted in. Without this the wiped graph is skipped forever.
+test_project_with_a_database_but_no_row_is_reindexed() {
+  local home repo out log
+  read -r home repo <<<"$(new_case)"
+  log="$home/calls.log"
+  mkdir -p "$home/cache"
+  : > "$home/cache/proj.db"
+  fm_graph_stub_projects "$home/projects.json" someone-else /somewhere/else
+  out=$(FM_STUB_PROJECTS="$home/projects.json" FM_STUB_LOG="$log" run_reindex "$home" "$repo")
+  assert_contains "$out" "graph refreshed (project=proj," "a wiped project must be re-indexed under its database's name"
+  assert_grep '"name":"proj"' "$log" "the re-index must address the database the graph kept"
+  pass "fm-graph-reindex.sh: a project whose row was lost is re-indexed, not skipped"
 }
 
 # The same rule one layer down, so it does not rest on the caller alone.
@@ -643,6 +677,8 @@ test_refresh_without_a_project_fails_loudly
 test_non_indexed_status_fails_with_its_hint
 test_garbage_payload_is_non_fatal
 test_hung_cli_is_bounded
+test_failed_refresh_keeps_the_prior_graph
+test_project_with_a_database_but_no_row_is_reindexed
 test_missing_directory_is_non_fatal
 test_mode_from_config_file
 test_env_overrides_config_mode

@@ -22,6 +22,9 @@
 #   FM_STUB_INDEX_NO_PROJECT  non-empty: omit `project` from the index_repository response
 #                     entirely, the way a future binary that stopped reporting it would
 #   FM_STUB_INDEX_STATUS   status index_repository reports, instead of "indexed"
+#   FM_STUB_INDEX_WIPE     non-empty: index_repository empties $CBM_CACHE_DIR/<name>.db
+#                     before it answers, the way 0.9.0's full index deletes the old
+#                     database first; pair it with FM_STUB_FAIL to model a killed run
 #
 # Like the real 0.9.0 binary, index_repository writes the entry named by `name` and,
 # only when no name is given, DERIVES one by slugging the repo_path it was handed -
@@ -66,6 +69,10 @@ tool=${2:-}
 shift 2 2>/dev/null || true
 [ -z "${FM_STUB_LOG:-}" ] || printf '%s %s\n' "$tool" "$*" >> "$FM_STUB_LOG"
 [ -z "${FM_STUB_SLEEP:-}" ] || sleep "$FM_STUB_SLEEP"
+if [ "$tool" = index_repository ] && [ -n "${FM_STUB_INDEX_WIPE:-}" ]; then
+  wipe=$(printf '%s' "${1:-}" | jq -r '.name // empty' 2>/dev/null)
+  [ -z "$wipe" ] || : > "${CBM_CACHE_DIR:?}/$wipe.db"
+fi
 case " ${FM_STUB_FAIL:-} " in
   *[\ ,]"$tool"[\ ,]*) echo "stub: $tool failed" >&2; exit 1 ;;
 esac
