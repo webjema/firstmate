@@ -266,8 +266,8 @@ prune_gone_branches() {
 # Run in the FOREGROUND, bounded by the reindex script's own timeout, because fleet
 # sync is called from the wake-handling path: a synchronous bounded call is reaped
 # by the process that started it, where a detached one could still be indexing long
-# after this supervision cycle ended. Measured refresh of a 14,735-node clone is
-# 0.1-4.4s, so the bound is headroom, not a working limit.
+# after this supervision cycle ended. A healthy refresh takes 20-30s; the bound
+# (480s by default) stops only a hung CLI, so this call can hold a caller that long.
 refresh_graph() {
   FM_GRAPH_SYNC_INNER=1 "$FM_ROOT/bin/fm-graph-reindex.sh" "$PROJ" || true
 }
