@@ -276,7 +276,8 @@ The next full run logged `pipeline.route path=reindex action=deleting_old_db`, w
 The skip rule then skipped it on every merge.
 
 `bin/fm-graph-lib.sh` now snapshots the database before each refresh and restores it on any failure, and `bin/fm-graph-reindex.sh` re-indexes a project whose database file the cache still holds but whose row is gone.
-The reindex bound is 105s, inside the 120s the closeout gives the whole script.
+The reindex bound was 105s then, inside the 120s the closeout gave the whole script.
+It is now 480s, inside the closeout's 600s, because a healthy refresh takes 20-30s and the bound exists only to stop a hung CLI.
 The one run that restored the graph took 99s end to end and reported 60,784 nodes.
 
 ## Re-verifying after a binary update

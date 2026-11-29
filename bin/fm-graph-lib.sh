@@ -136,12 +136,13 @@ fm_graph_mode() {
 # scaffold, a reindex does real work. Measured: list_projects 0.12-0.16s; on a
 # 14,735-node clone, cold index 4.0s. On the 58,268-node optiroq clone with the box
 # loaded, an incremental reindex spent 58-67s in its passes alone, so the old 60s
-# bound killed every refresh. The reindex bound stays under the 120s the
-# optiroq-workstation pipeline closeout gives this whole script: that caller kills
-# only the script, so a bound past its budget would orphan the CLI and skip the
-# restore fm_graph_reindex owes the graph.
+# bound killed every refresh. A healthy refresh takes 20-30s, so the 480s reindex
+# bound exists only to stop a hung CLI, never to cut a slow refresh short.
+# It must stay below the 600s the optiroq-workstation pipeline closeout gives this
+# whole script: that caller kills only the script, so a bound past its budget
+# would orphan the CLI and skip the restore fm_graph_reindex owes the graph.
 fm_graph_lookup_timeout() { printf '%s\n' "${FM_GRAPH_LOOKUP_TIMEOUT_SECS:-10}"; }
-fm_graph_reindex_timeout() { printf '%s\n' "${FM_GRAPH_REINDEX_TIMEOUT_SECS:-105}"; }
+fm_graph_reindex_timeout() { printf '%s\n' "${FM_GRAPH_REINDEX_TIMEOUT_SECS:-480}"; }
 
 # --- the graph's own files --------------------------------------------------
 
