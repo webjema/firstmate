@@ -37,8 +37,9 @@
 # choosing to index a project is a decision, not a side effect of a merge. Index
 # it once by hand (or over MCP) and every later merge refreshes it from here.
 # "Holds" includes a project whose row is gone but whose database file the graph
-# cache still keeps under the directory's name: that project was opted in, and a
-# failed refresh lost its row, so it is re-indexed under that name, not skipped.
+# cache still keeps under the directory's name, with no entry of that name left:
+# that project was opted in and a failed refresh lost its row, so it is re-indexed
+# under that name, not skipped. A live entry of that name is another clone's.
 # A failed refresh cannot lose a graph: bin/fm-graph-lib.sh restores it.
 #
 # The graph contract itself - binary resolution, call bounding, output parsing,

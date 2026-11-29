@@ -108,7 +108,7 @@ GRAPH_STUB=$(fm_graph_stub "$TMP_ROOT/graph-bin")
 run_sync_graph() {
   local home=$1
   shift
-  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_GRAPH_CLI="$GRAPH_STUB" \
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_GRAPH_CLI="$GRAPH_STUB" CBM_CACHE_DIR="$home/graph-cache" \
     "$ROOT/bin/fm-fleet-sync.sh" "$@" 2>/dev/null
 }
 
@@ -703,7 +703,7 @@ test_graph_unindexed_project_is_not_indexed() {
 run_reindex_graph() {
   local home=$1
   shift
-  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_GRAPH_CLI="$GRAPH_STUB" \
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_GRAPH_CLI="$GRAPH_STUB" CBM_CACHE_DIR="$home/graph-cache" \
     "$ROOT/bin/fm-graph-reindex.sh" "$@" 2>/dev/null
 }
 

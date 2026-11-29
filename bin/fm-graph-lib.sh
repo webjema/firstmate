@@ -149,10 +149,15 @@ fm_graph_reindex_timeout() { printf '%s\n' "${FM_GRAPH_REINDEX_TIMEOUT_SECS:-105
 fm_graph_cache_dir() { printf '%s\n' "${CBM_CACHE_DIR:-$HOME/.cache/codebase-memory-mcp}"; }
 
 # fm_graph_held_before <name>: true when the graph cache holds a database for
-# <name>. The binary never deletes that file on a failed index, so it outlives a
-# wiped project row and marks a project the graph indexed before.
+# <name> but list_projects holds no entry by that name. The binary never deletes
+# that file on a failed index, so it outlives a wiped project row and marks a
+# project the graph indexed before. An entry that still exists by that name
+# belongs to some other clone with the same basename, and is never taken over.
 fm_graph_held_before() {
-  [ -n "${1:-}" ] && [ -f "$(fm_graph_cache_dir)/$1.db" ]
+  local json
+  [ -n "${1:-}" ] && [ -f "$(fm_graph_cache_dir)/$1.db" ] || return 1
+  json=$(fm_graph_call "$(fm_graph_lookup_timeout)" list_projects) || return 1
+  printf '%s\n' "$json" | jq -e --arg n "$1" '[.projects[]? | select(.name == $n)] | length == 0' >/dev/null 2>&1
 }
 
 # fm_graph_snapshot <name>: copy <name>'s database (and a non-empty WAL) aside as
@@ -182,7 +187,7 @@ fm_graph_restore() {
   [ -d "$prev" ] || return 0
   rm -f "$db" "$db-wal" "$db-shm"
   mv "$prev/db" "$db" || return 1
-  [ ! -f "$prev/db-wal" ] || mv "$prev/db-wal" "$db-wal"
+  [ ! -f "$prev/db-wal" ] || mv "$prev/db-wal" "$db-wal" || return 1
   rm -rf "$prev"
 }
 
@@ -338,7 +343,9 @@ fm_graph_reindex() {
   fi
   if ! json=$(fm_graph_call "$(fm_graph_reindex_timeout)" index_repository "$args") \
       || ! nodes=$(fm_graph_check_landing "$json" "$name"); then
-    fm_graph_restore "$name"
+    if ! fm_graph_restore "$name"; then
+      fm_graph_note_error "$(cat "${FM_GRAPH_ERR_FILE:-/dev/null}" 2>/dev/null); and the snapshot could not be put back, so it is kept at $(fm_graph_cache_dir)/$name.db.fm-prev"
+    fi
     return 1
   fi
   fm_graph_drop_snapshot "$name"

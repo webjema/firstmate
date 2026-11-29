@@ -51,7 +51,7 @@ new_case() {
 run_reindex() {
   local home=$1 arg=$2
   FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" FM_GRAPH_CLI="${FM_GRAPH_CLI_OVERRIDE:-$STUB}" \
-    CBM_CACHE_DIR="${CBM_CACHE_DIR:-$home/cache}" \
+    CBM_CACHE_DIR="$home/cache" \
     "$ROOT/bin/fm-graph-reindex.sh" "$arg" 2> "$home/stderr.log"
 }
 
@@ -252,6 +252,20 @@ test_project_with_a_database_but_no_row_is_reindexed() {
   assert_contains "$out" "graph refreshed (project=proj," "a wiped project must be re-indexed under its database's name"
   assert_grep '"name":"proj"' "$log" "the re-index must address the database the graph kept"
   pass "fm-graph-reindex.sh: a project whose row was lost is re-indexed, not skipped"
+}
+
+# A second clone with the same basename (another home, a worktree copy) must not
+# take over the entry the first clone owns.
+test_same_basename_clone_does_not_take_over_an_entry() {
+  local home repo log
+  read -r home repo <<<"$(new_case)"
+  log="$home/calls.log"
+  mkdir -p "$home/cache"
+  : > "$home/cache/proj.db"
+  fm_graph_stub_projects "$home/projects.json" proj /somewhere/else/proj
+  FM_STUB_PROJECTS="$home/projects.json" FM_STUB_LOG="$log" run_reindex "$home" "$repo" >/dev/null
+  assert_no_grep "index_repository" "$log" "a clone must never re-point another clone's entry"
+  pass "fm-graph-reindex.sh: a same-named clone elsewhere is skipped, not re-indexed over the entry"
 }
 
 # The same rule one layer down, so it does not rest on the caller alone.
@@ -679,6 +693,7 @@ test_garbage_payload_is_non_fatal
 test_hung_cli_is_bounded
 test_failed_refresh_keeps_the_prior_graph
 test_project_with_a_database_but_no_row_is_reindexed
+test_same_basename_clone_does_not_take_over_an_entry
 test_missing_directory_is_non_fatal
 test_mode_from_config_file
 test_env_overrides_config_mode
