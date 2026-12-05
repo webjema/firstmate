@@ -123,7 +123,7 @@ Seeding at spawn makes every slot correct the next time it is used, instead of a
 
 `config/product-tracker` (local, gitignored) names the board `bin/fm-file-finding.sh` files product-scoped findings into, one `key=value` per line: `project=<gid>` and `section=<gid>`.
 A repository that needs a board of its own adds `project.<repo>=<gid>` and `section.<repo>=<gid>` beside them; everything else keeps using the bare pair, so a home with one board writes only those two lines.
-Three optional name keys name sections by name, on every board: `roadmap-section=` (default `Roadmap`) takes non-defect findings, `queue-section=` (default `Agent queue`) takes a triaged real card, and `captain-section=` (default `Needs captain`) takes a card the captain must decide.
+Three optional name keys name sections by name, on every board: `roadmap-section=` (default `Roadmap`) takes non-defect findings, `queue-section=` (default `Agent queue`) takes a triaged clear and urgent card, and `captain-section=` (default `Needs captain`) takes a card the owner must decide or schedule.
 A board with no section of that name holds the finding or leaves the card in Triage.
 `bin/fm-file-finding.sh --help` owns the format, including what a mapping that is present but unusable does.
 `FM_ASANA_PROJECT` and `FM_ASANA_SECTION` override the file from the environment, and `FM_ASANA_API` overrides the API base for tests.

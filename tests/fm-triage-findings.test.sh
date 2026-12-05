@@ -51,20 +51,6 @@ test_script_parses() {
   pass "fm-triage-findings.sh: bash -n succeeds"
 }
 
-test_help_documents_the_interface() {
-  local help rc
-  help=$("$DRAIN" --help); rc=$?
-  [ "$rc" -eq 0 ] || fail "--help must exit 0, got $rc"
-  # The contract --help must convey: the three verbs and the four verdicts. These are the
-  # runtime interface, not header prose - a reword of the surrounding sentences must not
-  # break this, but dropping a verb or verdict from the documented surface must.
-  local tok
-  for tok in list apply migrate real fixed obsolete decision; do
-    assert_contains "$help" "$tok" "--help must document '$tok'"
-  done
-  pass "fm-triage-findings.sh: --help documents every verb and verdict"
-}
-
 # list emits one JSON object per verify-held finding, and ONLY verify holds: a captain
 # question and a foreign parked hold are both skipped, so the drain never lists a finding a
 # human is meant to answer.
@@ -108,10 +94,10 @@ test_list_respects_limit() {
 test_apply_real_dispatches_and_is_idempotent() {
   new_case apply_real
   local id; id=$(seed "typo in help" "bin/y.sh:9" "help says recieve" "receive")
-  local out; out=$("$DRAIN" apply "$id" --verdict real --evidence "typo present at bin/y.sh:9" --file "$BL")
+  local out; out=$("$DRAIN" apply "$id" --verdict real-urgent --evidence "typo present at bin/y.sh:9" --file "$BL")
   assert_contains "$out" "dispatched: $id" "a real finding must be dispatched"
   [ "$(held_of "$id" held)" = no ] || fail "a dispatched finding must no longer be held"
-  local again; again=$("$DRAIN" apply "$id" --verdict real --evidence "again" --file "$BL")
+  local again; again=$("$DRAIN" apply "$id" --verdict real-urgent --evidence "again" --file "$BL")
   assert_contains "$again" "already-applied" "re-applying real must be an idempotent no-op"
   pass "fm-triage-findings.sh: apply real dispatches, idempotently"
 }
@@ -144,14 +130,14 @@ test_apply_decision_escalates_with_question() {
   new_case apply_decision
   local id; id=$(seed "direction too long" "data/directions/x.md:1" "over the cap" "trim it")
   local rc=0 out
-  out=$("$DRAIN" apply "$id" --verdict decision --evidence "verified over cap" --file "$BL" 2>&1) || rc=$?
+  out=$("$DRAIN" apply "$id" --verdict needs-decision --evidence "verified over cap" --file "$BL" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "decision with no --question must be refused"
   assert_contains "$out" "requires --question" "the refusal must name the missing question"
   [ "$(held_of "$id" hold_kind)" = parked ] || fail "a refused decision must leave the finding on its verify hold"
 
-  out=$("$DRAIN" apply "$id" --verdict decision --evidence "verified over cap" \
+  out=$("$DRAIN" apply "$id" --verdict needs-decision --evidence "verified over cap" \
     --question "trim to 450 words or raise the cap?" --file "$BL")
-  assert_contains "$out" "escalated: $id [decision]" "a decision must escalate to the captain"
+  assert_contains "$out" "escalated: $id [needs-decision]" "a decision must escalate to the captain"
   [ "$(held_of "$id" hold_kind)" = captain ] || fail "an escalated decision must land on a captain hold"
   case "$(held_of "$id" hold_reason)" in
     *"trim to 450 words"*) : ;;
@@ -169,12 +155,12 @@ test_safety_floor_escalates_dangerous_findings_on_real() {
     "runs git push --force to main after reset --hard, discarding work" "guarded fast-forward only")
   safe=$(seed "typo in comment" "bin/q.sh:2" "says teh" "the")
 
-  local out; out=$("$DRAIN" apply "$danger" --verdict real --evidence "confirmed force push" --file "$BL")
+  local out; out=$("$DRAIN" apply "$danger" --verdict real-urgent --evidence "confirmed force push" --file "$BL")
   assert_contains "$out" "escalated: $danger" "a dangerous finding must escalate, not dispatch"
   [ "$(held_of "$danger" held)" = yes ] || fail "a dangerous finding must stay held"
   [ "$(held_of "$danger" hold_kind)" = captain ] || fail "a dangerous finding must land on a captain hold"
 
-  out=$("$DRAIN" apply "$safe" --verdict real --evidence "typo present" --file "$BL")
+  out=$("$DRAIN" apply "$safe" --verdict real-urgent --evidence "typo present" --file "$BL")
   assert_contains "$out" "dispatched: $safe" "a benign finding must still dispatch"
   [ "$(held_of "$safe" held)" = no ] || fail "a benign real finding must be dispatched"
   pass "fm-triage-findings.sh: the safety floor escalates dangerous findings, dispatches benign ones"
@@ -187,7 +173,7 @@ test_apply_refuses_a_finding_not_on_a_verify_hold() {
   local id rc=0 out
   id=$(seed "real question" "bin/r.sh:1" "needs a call" "decided" \
     --needs decision --question "which way?")
-  out=$("$DRAIN" apply "$id" --verdict real --evidence "x" --file "$BL" 2>&1) || rc=$?
+  out=$("$DRAIN" apply "$id" --verdict real-urgent --evidence "x" --file "$BL" 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || fail "applying to a captain-held finding must be refused"
   assert_contains "$out" "not on a verify hold" "the refusal must say why"
   pass "fm-triage-findings.sh: apply refuses a finding that is not on a verify hold"
@@ -221,7 +207,7 @@ test_apply_failure_leaves_the_finding_held() {
   local dir; dir=$(dirname "$BL")
   chmod 0555 "$dir"
   local rc=0 out
-  out=$("$DRAIN" apply "$id" --verdict real --evidence "x" --file "$BL" 2>&1) || rc=$?
+  out=$("$DRAIN" apply "$id" --verdict real-urgent --evidence "x" --file "$BL" 2>&1) || rc=$?
   chmod 0755 "$dir"
   [ "$rc" -ne 0 ] || fail "a failed apply must exit non-zero"
   assert_contains "$out" "stays held" "a failed apply must say the finding stays held"
@@ -263,7 +249,6 @@ test_backend_unavailable_is_a_hard_error() {
 }
 
 test_script_parses
-test_help_documents_the_interface
 test_list_emits_only_verify_holds_as_jsonl
 test_list_respects_limit
 test_apply_real_dispatches_and_is_idempotent

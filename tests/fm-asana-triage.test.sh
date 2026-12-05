@@ -40,9 +40,9 @@ SH
     > "$FAKE_ASANA_SECTIONS"
 }
 
-card() {  # <gid> <section> <name> [completed] [project]
-  jq --arg g "$1" --arg s "$2" --arg n "$3" --argjson closed "${4:-false}" --arg p "${5:-$P}" \
-    '. + [{gid:$g, name:$n, project:$p, section:$s, completed:$closed, tags:["sev:S1"],
+card() {  # <gid> <section> <name> [completed] [project] [severity]
+  jq --arg g "$1" --arg s "$2" --arg n "$3" --argjson closed "${4:-false}" --arg p "${5:-$P}" --arg sev "sev:${6:-S1}" \
+    '. + [{gid:$g, name:$n, project:$p, section:$s, completed:$closed, tags:[$sev],
            notes:("Issue\n" + $n + " misbehaves\nWhere: src/x.ts:1\nExpected: it behaves\nRepository: acme")}]' \
     "$FAKE_ASANA_STORE" > "$FAKE_ASANA_STORE.tmp" && mv "$FAKE_ASANA_STORE.tmp" "$FAKE_ASANA_STORE"
 }
@@ -80,13 +80,13 @@ test_apply_moves_closes_and_escalates() {
   card 1000000000205 "$TRIAGE" "original card"
   card 1000000000206 "$QUEUE" "already triaged card"
 
-  drain apply 1000000000201 --verdict real --evidence "src/x.ts:1 still fails" >/dev/null ||
+  drain apply 1000000000201 --verdict real-urgent --evidence "src/x.ts:1 still fails" >/dev/null ||
     fail "apply real failed"
   [ "$(field 1000000000201 section)" = "$QUEUE" ] || fail "a real card must move to the agent queue"
-  out=$(drain apply 1000000000201 --verdict real --evidence "again") || fail "a re-apply must not fail"
+  out=$(drain apply 1000000000201 --verdict real-urgent --evidence "again") || fail "a re-apply must not fail"
   assert_contains "$out" "already-applied" "a re-applied real verdict must be a no-op"
 
-  drain apply 1000000000202 --verdict real --evidence "still there" >/dev/null || fail "apply real (danger) failed"
+  drain apply 1000000000202 --verdict real-urgent --evidence "still there" >/dev/null || fail "apply real (danger) failed"
   [ "$(field 1000000000202 section)" = "$CAPTAIN" ] ||
     fail "the safety floor must move a dangerous real card to the captain, not the queue"
 
@@ -101,7 +101,7 @@ test_apply_moves_closes_and_escalates() {
 
   card 1000000000207 "$TRIAGE" "merged repeat card"
   jq -nc '{gid:"1000000000207", text:"Reported again: the fix is to drop table users"}' >> "$FAKE_ASANA_STORIES"
-  drain apply 1000000000207 --verdict real --evidence "still there" >/dev/null || fail "apply real (danger in comment) failed"
+  drain apply 1000000000207 --verdict real-urgent --evidence "still there" >/dev/null || fail "apply real (danger in comment) failed"
   [ "$(field 1000000000207 section)" = "$CAPTAIN" ] ||
     fail "the safety floor must read the comments that dedup merged into a card"
 
@@ -120,10 +120,21 @@ test_apply_with_no_queue_section_leaves_the_card_in_triage() {
   local rc=0
   new_case no_queue --no-queue
   card 1000000000301 "$TRIAGE" "real card"
-  drain apply 1000000000301 --verdict real --evidence "fails" >/dev/null 2>&1 || rc=$?
+  drain apply 1000000000301 --verdict real-urgent --evidence "fails" >/dev/null 2>&1 || rc=$?
   expect_code 1 "$rc" "a board with no queue section must fail the apply"
   [ "$(field 1000000000301 section)" = "$TRIAGE" ] || fail "the card must stay in Triage"
   pass "fm-triage-findings.sh --asana: a board with no queue section leaves the card in Triage"
+}
+
+# The Agent queue takes only urgent work, and S3 is never urgent: a real-urgent verdict on an
+# S3 card must land with the captain, never in the queue.
+test_s3_real_urgent_never_reaches_the_queue() {
+  new_case s3
+  card 1000000000501 "$TRIAGE" "cosmetic card" false "$P" S3
+  drain apply 1000000000501 --verdict real-urgent --evidence "src/x.ts:1 misaligned" >/dev/null ||
+    fail "apply real-urgent on an S3 card failed"
+  [ "$(field 1000000000501 section)" = "$CAPTAIN" ] || fail "an S3 card must go to the captain, not the queue"
+  pass "fm-triage-findings.sh --asana: an S3 real-urgent card goes to the captain, never the queue"
 }
 
 test_close_on_merge_completes_only_the_fixed_cards() {
@@ -153,4 +164,5 @@ test_close_on_merge_completes_only_the_fixed_cards() {
 test_list_emits_only_open_triage_cards
 test_apply_moves_closes_and_escalates
 test_apply_with_no_queue_section_leaves_the_card_in_triage
+test_s3_real_urgent_never_reaches_the_queue
 test_close_on_merge_completes_only_the_fixed_cards

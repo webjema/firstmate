@@ -75,7 +75,7 @@ case "$method $route" in
   "GET /tasks/"*)
     if jq -e --arg g "$(id_after tasks)" 'any(.[]; .gid == $g)' "$store" >/dev/null; then
       jq --arg g "$(id_after tasks)" '.[] | select(.gid == $g)
-        | {data: {gid, name, notes, completed: (.completed // false),
+        | {data: {gid, name, notes, completed: (.completed // false), tags: [(.tags // [])[] | {name: .}],
                   memberships: [{project: {gid: .project}, section: {gid: (.section // "")}}]}}' "$store"
       printf '\n200\n'
     else
