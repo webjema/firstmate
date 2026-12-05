@@ -10,8 +10,9 @@
 #
 # Usage:
 #   fm-triage-findings.sh list [--limit N] [--file <backlog.md> | --asana [--repo <owner/repo>]]
-#   fm-triage-findings.sh apply <id> --verdict <real|fixed|obsolete|duplicate|decision>
+#   fm-triage-findings.sh apply <id> --verdict <real-urgent|later|roadmap|needs-decision|fixed|obsolete|duplicate>
 #                                 --evidence <text> [--question <text>] [--duplicate-of <id>]
+#                                 [--severity <S0|S1|S2|S3>]
 #                                 [--file <backlog.md> | --asana [--repo <owner/repo>]]
 #   fm-triage-findings.sh migrate [--file <backlog.md>]
 #
@@ -35,27 +36,35 @@
 # APPLY records one verdict for one finding, idempotently, and NEVER drops a finding: every
 # path either resolves the hold or leaves it exactly as it was. --evidence is required and is
 # recorded so a closed or dispatched finding says why.
-#   real      the defect still reproduces in current code. The hold is cleared and the finding
-#             becomes dispatchable work - UNLESS the safety floor (below) fires, in which case
-#             it escalates to the captain instead, whatever the verdict.
-#   fixed     the code already fixes it. The finding is closed with the evidence as its note.
-#   obsolete  the finding no longer applies (code deleted, design changed). Closed likewise.
-#   duplicate the finding repeats another one, named by --duplicate-of. Closed likewise, with
-#             "duplicate of <id>" leading the note.
-#   decision  verifying it surfaced a product/architecture call only the captain can make.
-#             Re-held under kind captain with --question as the reason; --question is REQUIRED,
-#             like it is at filing time, because a captain hold with no question is a silent
-#             row. This is the drain's own escalation path.
-# Idempotence is by current state, read before acting: a `real` finding already unheld, a
-# `fixed`/`obsolete` finding already closed, or a `decision` finding already on the same
-# captain hold is reported as already-applied and the tracker is not touched again. A finding
+# The four "still real" verdicts route the work by how ready and how urgent it is; the
+# `triage` skill owns the bars that pick one. Only real-urgent can start work.
+#   real-urgent    clear and urgent. The hold is cleared and the finding becomes dispatchable
+#                  work - UNLESS the safety floor (below) fires, in which case it escalates to
+#                  the captain instead. An S3 finding is never urgent: real-urgent on it is
+#                  applied as later, and the output says so. The severity is --severity when
+#                  given (the verifier's own judgment), else the filed one (the body's
+#                  "Severity:" line, or a card's sev:S# tag).
+#   later          clear but not urgent. Re-held under kind captain with the question "When
+#                  should this be built?", plus --question when given.
+#   roadmap        really big work. Re-held under kind captain, the reason led by "roadmap:"
+#                  (the backlog has no roadmap section); --question is optional.
+#   needs-decision unclear: an open question only the captain can settle. Re-held under kind
+#                  captain with --question as the reason; --question is REQUIRED, like it is at
+#                  filing time, because a captain hold with no question is a silent row.
+#   fixed          the code already fixes it. The finding is closed with the evidence as its note.
+#   obsolete       the finding no longer applies (code deleted, design changed). Closed likewise.
+#   duplicate      the finding repeats another one, named by --duplicate-of. Closed likewise,
+#                  with "duplicate of <id>" leading the note.
+# Idempotence is by current state, read before acting: a real-urgent finding already unheld, a
+# `fixed`/`obsolete` finding already closed, or any other real verdict on a finding already on
+# a captain hold is reported as already-applied and the tracker is not touched again. A finding
 # whose hold is no longer a verify hold is refused (it was already triaged or was never in the
 # queue), so a stale batch cannot re-open a resolved finding. Any tasks-axi failure leaves the
 # finding on its verify hold and exits non-zero, so a failed apply loses nothing.
 #
 # THE SAFETY FLOOR. The drain must never auto-dispatch something destructive, irreversible, or
 # security-sensitive, however confidently a verifier calls it real: those are exactly the
-# things AGENTS.md section 8 keeps escalating to a human. So `apply --verdict real` scans the
+# things AGENTS.md section 8 keeps escalating to a human. So `apply --verdict real-urgent` scans the
 # finding's own text (title + where + why + expected) for danger markers - privilege and root,
 # secret and credential handling, history rewriting and force pushes, data deletion,
 # production deploys, anything self-described as destructive or irreversible - and on a match
@@ -72,10 +81,15 @@
 #   fixed, obsolete   completes the card.
 #   duplicate         first comments the card's text on the --duplicate-of card, then
 #                     completes it, so the open card carries all the evidence.
-#   real              moves the card to the queue section (queue-section=, default "Agent
+#   real-urgent       moves the card to the queue section (queue-section=, default "Agent
 #                     queue"), where the pipeline picks work up. A danger marker moves it to
-#                     the captain section (captain-section=, default "Needs captain") instead.
-#   decision          moves the card to the captain section, with --question in the comment.
+#                     the captain section (captain-section=, default "Needs captain") instead,
+#                     and a sev:S3 card is applied as later.
+#   later             moves the card to the captain section, the comment asking "When should
+#                     this be built?" first.
+#   roadmap           moves the card to the roadmap section (roadmap-section=, default
+#                     "Roadmap").
+#   needs-decision    moves the card to the captain section, with --question in the comment.
 # The sections are found by name on the card's board (config/product-tracker owns the names).
 # A card not on the board is refused. A card not in Triage is refused, except when it is
 # already where this verdict puts it, which is reported as already-applied. A board with no
@@ -295,8 +309,17 @@ danger_marker() {  # <text>  -> prints the matched marker, or nothing
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | grep -oiE "$DANGER_RE" | head -1 || true
 }
 
+VERDICTS="real-urgent|later|roadmap|needs-decision|fixed|obsolete|duplicate"
+LATER_QUESTION="When should this be built?"
+
+# The question a later verdict asks the captain: when, first, then any real question.
+later_question() {  # <question>
+  printf '%s%s' "$LATER_QUESTION" "${1:+ $1}"
+}
+
 do_apply() {
   local id="" verdict="" evidence="" question="" dup="" i
+  SEVERITY=""
   [ ${#ARGS[@]} -gt 0 ] || die "apply needs a finding id (see --help)"
   id=${ARGS[0]}
   case "$id" in --*) die "apply needs a finding id as its first argument (see --help)" ;; esac
@@ -306,19 +329,22 @@ do_apply() {
       --evidence) evidence=${ARGS[i+1]:-}; i=$((i+1)) ;;
       --question) question=${ARGS[i+1]:-}; i=$((i+1)) ;;
       --duplicate-of) dup=${ARGS[i+1]:-}; i=$((i+1)) ;;
+      --severity) SEVERITY=${ARGS[i+1]:-}; i=$((i+1)) ;;
       *) die "apply: unknown argument '${ARGS[i]}'" ;;
     esac
   done
   case "$verdict" in
-    real|fixed|obsolete|duplicate|decision) ;;
-    '') die "apply needs --verdict real|fixed|obsolete|duplicate|decision" ;;
-    *) die "apply: --verdict must be real|fixed|obsolete|duplicate|decision, got '$verdict'" ;;
+    real-urgent|later|roadmap|needs-decision|fixed|obsolete|duplicate) ;;
+    '') die "apply needs --verdict $VERDICTS" ;;
+    *) die "apply: --verdict must be $VERDICTS, got '$verdict'" ;;
   esac
   [ -n "$evidence" ] || die "apply needs --evidence naming what the verifier found"
-  [ "$verdict" != decision ] || [ -n "$question" ] ||
-    die "apply --verdict decision requires --question naming what the captain must decide"
-  [ "$verdict" = decision ] || [ -z "$question" ] ||
-    die "apply: --question is only valid with --verdict decision"
+  case "$SEVERITY" in ''|S0|S1|S2|S3) ;; *) die "apply: --severity must be S0, S1, S2 or S3, got '$SEVERITY'" ;; esac
+  [ "$verdict" != needs-decision ] || [ -n "$question" ] ||
+    die "apply --verdict needs-decision requires --question naming what the captain must decide"
+  case "$verdict" in later|roadmap|needs-decision) ;; *)
+    [ -z "$question" ] || die "apply: --question is only valid with --verdict later, roadmap or needs-decision" ;;
+  esac
   [ "$verdict" != duplicate ] || [ -n "$dup" ] ||
     die "apply --verdict duplicate requires --duplicate-of naming the finding it repeats"
   [ "$verdict" = duplicate ] || [ -z "$dup" ] ||
@@ -356,34 +382,41 @@ do_apply() {
       ;;
   esac
 
-  # real and decision act on the hold, so they require the finding to still BE on our verify
-  # hold. If it is not, it was already triaged (or was never a queued finding), and re-acting
-  # would re-open resolved work - refuse instead.
-  if fm_is_verify_hold "$kind" "$reason"; then :; else
-    if [ "$verdict" = real ]; then
-      # Already dispatched, or already escalated by the safety floor on a prior identical
-      # verdict - both are this same verdict already applied, so report and stop.
-      if [ "$held" = no ]; then
-        echo "already-applied: $id already dispatchable [real]"
-        return 0
-      fi
-      case "$reason" in
-        "captain: verified real but flagged"*)
-          echo "already-applied: $id already escalated to the captain [real]"
-          return 0
-          ;;
-      esac
+  # S3 is never urgent, so it never reaches dispatch; it goes to the captain to schedule.
+  if [ "$verdict" = real-urgent ]; then
+    local body
+    body=$(show_body "$id")
+    # Fail closed: an unread body could hide an S3 or a danger marker.
+    [ -n "$body" ] || { echo "fm-triage-findings.sh: could not read $id; it stays held" >&2; return 1; }
+    if [ "${SEVERITY:-$(printf '%s\n' "$body" | sed -n 's/^Severity: *//p' | head -1)}" = S3 ]; then
+      echo "rerouted: $id is S3, which is never urgent - applied as later"
+      verdict=later
     fi
-    if [ "$verdict" = decision ] && [ "$kind" = captain ]; then
-      echo "already-applied: $id already held for the captain [decision]"
+  fi
+
+  # The real verdicts act on the hold, so they require the finding to still BE on our verify
+  # hold. If it is not, it was already triaged (or was never a queued finding), and re-acting
+  # would re-open resolved work - refuse instead. The one exception is this same verdict
+  # already applied - the hold it leaves is recognised below, and the apply is a no-op.
+  if fm_is_verify_hold "$kind" "$reason"; then :; else
+    local done_already=0
+    [ "$verdict" != real-urgent ] || [ "$held" != no ] || done_already=1
+    case "$verdict:$kind:$reason" in
+      "real-urgent:captain:captain: verified real but flagged"*|later:captain:later:*|roadmap:captain:roadmap:*|needs-decision:captain:decision:*)
+        done_already=1 ;;
+    esac
+    if [ "$done_already" -eq 1 ]; then
+      echo "already-applied: $id [$verdict]"
       return 0
     fi
     die "apply: $id is not on a verify hold (kind=${kind:-none}, held=$held) - it was already triaged; refusing to re-open it"
   fi
 
   case "$verdict" in
-    real)     apply_real "$id" "$evidence" ;;
-    decision) apply_decision "$id" "$question" ;;
+    real-urgent)    apply_real "$id" "$evidence" ;;
+    later)          apply_captain "$id" later "later: $(later_question "$question")" ;;
+    roadmap)        apply_captain "$id" roadmap "roadmap: really big - plan it before building${question:+: $question}" ;;
+    needs-decision) apply_captain "$id" needs-decision "decision: $question" ;;
   esac
 }
 
@@ -416,17 +449,17 @@ $(show_body "$id")"
     return 0
   fi
   if axi unhold "$id" >/dev/null 2>&1; then
-    echo "dispatched: $id [real] - $evidence"
+    echo "dispatched: $id [real-urgent] - $evidence"
   else
     echo "fm-triage-findings.sh: could not clear the hold on $id; it stays held" >&2
     return 1
   fi
 }
 
-apply_decision() {  # <id> <question>
-  local id=$1 question=$2
-  if axi hold "$id" --reason "decision: $(fm_sanitize_reason "$question")" --kind captain >/dev/null 2>&1; then
-    echo "escalated: $id [decision] - held for the captain: $question"
+apply_captain() {  # <id> <verdict> <reason>
+  local id=$1 verdict=$2 reason=$3
+  if axi hold "$id" --reason "$(fm_sanitize_reason "$reason")" --kind captain >/dev/null 2>&1; then
+    echo "escalated: $id [$verdict] - held for the captain: $reason"
   else
     echo "fm-triage-findings.sh: could not re-hold $id for the captain; it stays held" >&2
     return 1
@@ -475,9 +508,9 @@ asana_act() {  # <gid> <comment> <complete|section-gid> <done-line>
 }
 
 asana_apply() {  # <gid> <verdict> <evidence> <question> <duplicate-of>
-  local id=$1 verdict=$2 evidence=$3 question=$4 dup=$5 card completed onboard current marker queue="" captain=""
+  local id=$1 verdict=$2 evidence=$3 question=$4 dup=$5 card completed onboard current marker queue="" captain="" roadmap=""
   case "$id" in *[!0-9]*|'') die "apply --asana needs a card gid, got '$id'" ;; esac
-  asana_api GET "/tasks/$id?opt_fields=name,notes,completed,memberships.project.gid,memberships.section.gid" ||
+  asana_api GET "/tasks/$id?opt_fields=name,notes,completed,tags.name,memberships.project.gid,memberships.section.gid" ||
     { echo "fm-triage-findings.sh: could not read card $id ($API_ERR); nothing changed" >&2; exit 1; }
   card=$API_BODY
   completed=$(printf '%s' "$card" | jq -r '.data.completed // false')
@@ -513,27 +546,49 @@ asana_apply() {  # <gid> <verdict> <evidence> <question> <duplicate-of>
   esac
 
   [ "$completed" != true ] || die "apply: card $id is already closed; refusing to re-open it"
+  # S3 is never urgent, so it never reaches the queue; it goes to the captain to schedule.
+  if [ "$verdict" = real-urgent ] &&
+    [ "${SEVERITY:-$(printf '%s' "$card" | jq -r '[.data.tags[]?.name // "" | select(startswith("sev:")) | ltrimstr("sev:")] | first // ""')}" = S3 ]; then
+    echo "rerouted: $id is S3, which is never urgent - applied as later"
+    verdict=later
+  fi
   captain=$(section_or_die "$CAPTAIN_SECTION_NAME") || exit 1
-  if [ -n "$captain" ] && [ "$current" = "$captain" ]; then
+  if [ "$verdict" != roadmap ] && [ -n "$captain" ] && [ "$current" = "$captain" ]; then
     echo "already-applied: $id already with the captain [$verdict]"
     return 0
   fi
-  if [ "$verdict" = real ]; then
+  if [ "$verdict" = real-urgent ]; then
     queue=$(section_or_die "$QUEUE_SECTION_NAME") || exit 1
     if [ -n "$queue" ] && [ "$current" = "$queue" ]; then
-      echo "already-applied: $id already dispatchable [real]"
+      echo "already-applied: $id already dispatchable [real-urgent]"
+      return 0
+    fi
+  fi
+  if [ "$verdict" = roadmap ]; then
+    roadmap=$(section_or_die "$ROADMAP_SECTION_NAME") || exit 1
+    if [ -n "$roadmap" ] && [ "$current" = "$roadmap" ]; then
+      echo "already-applied: $id already on the roadmap [roadmap]"
       return 0
     fi
   fi
   [ "$current" = "$ASANA_SECTION" ] ||
     die "apply: card $id is not in Triage - it was already triaged; refusing to re-open it"
 
-  if [ "$verdict" = decision ]; then
-    [ -n "$captain" ] || { echo "fm-triage-findings.sh: board $ASANA_PROJECT has no '$CAPTAIN_SECTION_NAME' section (captain-section=); card $id stays in Triage" >&2; return 1; }
-    asana_act "$id" "$(printf 'triage: decision - %s\n\nEvidence: %s' "$question" "$evidence")" "$captain" \
-      "escalated: $id [decision] - moved to '$CAPTAIN_SECTION_NAME': $question"
-    return
-  fi
+  case "$verdict" in
+    later|needs-decision)
+      [ "$verdict" = needs-decision ] || question=$(later_question "$question")
+      [ -n "$captain" ] || { echo "fm-triage-findings.sh: board $ASANA_PROJECT has no '$CAPTAIN_SECTION_NAME' section (captain-section=); card $id stays in Triage" >&2; return 1; }
+      asana_act "$id" "$(printf 'triage: %s - %s\n\nEvidence: %s' "$verdict" "$question" "$evidence")" "$captain" \
+        "escalated: $id [$verdict] - moved to '$CAPTAIN_SECTION_NAME': $question"
+      return
+      ;;
+    roadmap)
+      [ -n "$roadmap" ] || { echo "fm-triage-findings.sh: board $ASANA_PROJECT has no '$ROADMAP_SECTION_NAME' section (roadmap-section=); card $id stays in Triage" >&2; return 1; }
+      asana_act "$id" "$(printf 'triage: roadmap - really big, plan it before building%s\n\nEvidence: %s' "${question:+: $question}" "$evidence")" "$roadmap" \
+        "moved: $id [roadmap] - moved to '$ROADMAP_SECTION_NAME'"
+      return
+      ;;
+  esac
 
   # Dedup merges repeats in as comments, so the floor reads them too.
   asana_api GET "/tasks/$id/stories?opt_fields=text,resource_subtype&limit=100" ||
@@ -547,7 +602,7 @@ asana_apply() {  # <gid> <verdict> <evidence> <question> <duplicate-of>
     return
   fi
   [ -n "$queue" ] || { echo "fm-triage-findings.sh: board $ASANA_PROJECT has no '$QUEUE_SECTION_NAME' section (queue-section=); card $id stays in Triage" >&2; return 1; }
-  asana_act "$id" "triage: real - $evidence" "$queue" "dispatched: $id [real] - $evidence"
+  asana_act "$id" "triage: real-urgent - $evidence" "$queue" "dispatched: $id [real-urgent] - $evidence"
 }
 
 # --- migrate -----------------------------------------------------------------

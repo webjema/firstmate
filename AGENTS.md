@@ -209,7 +209,7 @@ A tracker it cannot reach leaves the finding held locally instead of dropped, an
 Crewmates file directly through it and report what they filed.
 
 A filed fleet finding is not a human question by default.
-It lands under a machine-drainable hold, and the `triage` skill drains that queue: it verifies each finding against the code as it stands now, then dispatches the ones that still reproduce, closes the ones already fixed or obsolete, and escalates only a genuine product or access call - never dispatching anything destructive, irreversible, or security-sensitive.
+It lands under a machine-drainable hold, and the `triage` skill drains that queue: it verifies each finding against the code as it stands now, then dispatches only the clear and urgent ones, routes the rest to the owner or the roadmap, and closes the ones already fixed or obsolete - never dispatching anything destructive, irreversible, or security-sensitive.
 The same skill drains the product board's Triage section with `bin/fm-triage-findings.sh --asana`.
 A finding reaches a human hold only when its filer says it must, with `bin/fm-file-finding.sh --needs decision|resource` and the exact question it turns on, because a hold with no question is the silent row this default flip ends.
 The session-start digest surfaces the count still awaiting the drain, so the queue is drained rather than left to sit; load the `triage` skill when the fleet is idle, or on `/triage`.
