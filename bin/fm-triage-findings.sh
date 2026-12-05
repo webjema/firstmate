@@ -12,6 +12,7 @@
 #   fm-triage-findings.sh list [--limit N] [--file <backlog.md> | --asana [--repo <owner/repo>]]
 #   fm-triage-findings.sh apply <id> --verdict <real-urgent|later|roadmap|needs-decision|fixed|obsolete|duplicate>
 #                                 --evidence <text> [--question <text>] [--duplicate-of <id>]
+#                                 [--severity <S0|S1|S2|S3>]
 #                                 [--file <backlog.md> | --asana [--repo <owner/repo>]]
 #   fm-triage-findings.sh migrate [--file <backlog.md>]
 #
@@ -39,9 +40,10 @@
 # `triage` skill owns the bars that pick one. Only real-urgent can start work.
 #   real-urgent    clear and urgent. The hold is cleared and the finding becomes dispatchable
 #                  work - UNLESS the safety floor (below) fires, in which case it escalates to
-#                  the captain instead. A finding whose severity is S3 (its body's
-#                  "Severity: S3" line, or a card's sev:S3 tag) is never urgent: real-urgent on
-#                  it is applied as later, and the output says so.
+#                  the captain instead. An S3 finding is never urgent: real-urgent on it is
+#                  applied as later, and the output says so. The severity is --severity when
+#                  given (the verifier's own judgment), else the filed one (the body's
+#                  "Severity:" line, or a card's sev:S# tag).
 #   later          clear but not urgent. Re-held under kind captain with the question "When
 #                  should this be built?", plus --question when given.
 #   roadmap        really big work. Re-held under kind captain, the reason led by "roadmap:"
@@ -317,6 +319,7 @@ later_question() {  # <question>
 
 do_apply() {
   local id="" verdict="" evidence="" question="" dup="" i
+  SEVERITY=""
   [ ${#ARGS[@]} -gt 0 ] || die "apply needs a finding id (see --help)"
   id=${ARGS[0]}
   case "$id" in --*) die "apply needs a finding id as its first argument (see --help)" ;; esac
@@ -326,6 +329,7 @@ do_apply() {
       --evidence) evidence=${ARGS[i+1]:-}; i=$((i+1)) ;;
       --question) question=${ARGS[i+1]:-}; i=$((i+1)) ;;
       --duplicate-of) dup=${ARGS[i+1]:-}; i=$((i+1)) ;;
+      --severity) SEVERITY=${ARGS[i+1]:-}; i=$((i+1)) ;;
       *) die "apply: unknown argument '${ARGS[i]}'" ;;
     esac
   done
@@ -335,6 +339,7 @@ do_apply() {
     *) die "apply: --verdict must be $VERDICTS, got '$verdict'" ;;
   esac
   [ -n "$evidence" ] || die "apply needs --evidence naming what the verifier found"
+  case "$SEVERITY" in ''|S0|S1|S2|S3) ;; *) die "apply: --severity must be S0, S1, S2 or S3, got '$SEVERITY'" ;; esac
   [ "$verdict" != needs-decision ] || [ -n "$question" ] ||
     die "apply --verdict needs-decision requires --question naming what the captain must decide"
   case "$verdict" in later|roadmap|needs-decision) ;; *)
@@ -378,10 +383,15 @@ do_apply() {
   esac
 
   # S3 is never urgent, so it never reaches dispatch; it goes to the captain to schedule.
-  if [ "$verdict" = real-urgent ] &&
-    [ "$(show_body "$id" | sed -n 's/^Severity: *//p' | head -1)" = S3 ]; then
-    echo "rerouted: $id is S3, which is never urgent - applied as later"
-    verdict=later
+  if [ "$verdict" = real-urgent ]; then
+    local body
+    body=$(show_body "$id")
+    # Fail closed: an unread body could hide an S3 or a danger marker.
+    [ -n "$body" ] || { echo "fm-triage-findings.sh: could not read $id; it stays held" >&2; return 1; }
+    if [ "${SEVERITY:-$(printf '%s\n' "$body" | sed -n 's/^Severity: *//p' | head -1)}" = S3 ]; then
+      echo "rerouted: $id is S3, which is never urgent - applied as later"
+      verdict=later
+    fi
   fi
 
   # The real verdicts act on the hold, so they require the finding to still BE on our verify
@@ -392,7 +402,7 @@ do_apply() {
     local done_already=0
     [ "$verdict" != real-urgent ] || [ "$held" != no ] || done_already=1
     case "$verdict:$kind:$reason" in
-      "real-urgent:captain:captain: verified real but flagged"*|later:captain:later:*|roadmap:captain:roadmap:*|needs-decision:captain:*)
+      "real-urgent:captain:captain: verified real but flagged"*|later:captain:later:*|roadmap:captain:roadmap:*|needs-decision:captain:decision:*)
         done_already=1 ;;
     esac
     if [ "$done_already" -eq 1 ]; then
@@ -538,12 +548,12 @@ asana_apply() {  # <gid> <verdict> <evidence> <question> <duplicate-of>
   [ "$completed" != true ] || die "apply: card $id is already closed; refusing to re-open it"
   # S3 is never urgent, so it never reaches the queue; it goes to the captain to schedule.
   if [ "$verdict" = real-urgent ] &&
-    printf '%s' "$card" | jq -e '[.data.tags[]?.name] | index("sev:S3")' >/dev/null; then
+    [ "${SEVERITY:-$(printf '%s' "$card" | jq -r '[.data.tags[]?.name // "" | select(startswith("sev:")) | ltrimstr("sev:")] | first // ""')}" = S3 ]; then
     echo "rerouted: $id is S3, which is never urgent - applied as later"
     verdict=later
   fi
   captain=$(section_or_die "$CAPTAIN_SECTION_NAME") || exit 1
-  if [ -n "$captain" ] && [ "$current" = "$captain" ]; then
+  if [ "$verdict" != roadmap ] && [ -n "$captain" ] && [ "$current" = "$captain" ]; then
     echo "already-applied: $id already with the captain [$verdict]"
     return 0
   fi

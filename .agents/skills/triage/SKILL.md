@@ -60,12 +60,12 @@ The verdicts, and what each means:
 A finding that is still real gets one of four routes.
 Apply these bars in order, and stop at the first that matches:
 
-1. **roadmap** - really big work: more than one card of work, a new capability, or more than one pull request can deliver. Do not split it.
+1. **roadmap** - really big work: more than one card of work, a new capability, or work one pull request cannot deliver. Do not split it.
 2. **needs-decision** - unclear work: a choice is open, the finding has no observable result and you cannot write one, or it contradicts itself, the code, or the direction. It must carry the exact questions.
 3. **real-urgent** - clear AND urgent. Clear: no open question, and an observable result. Urgent: S0, S1, or an S2 that breaks a real flow or corrupts data, numbers or verdicts. An S2 with an easy workaround that harms nobody's result is not urgent, and an S3 is never urgent. This is the only route that starts work.
 4. **later** - clear but not urgent: very small, picky, polish, nice to have, cosmetic, or S3 that does not block quality. The owner decides when to build it; the script asks "When should this be built?". Do not close it as low value; close only a truly speculative idea with no user or runtime value, as **obsolete**.
 
-Judge the severity yourself from the code; do not copy the filed tag.
+Judge the severity yourself from the code, and pass it with `--severity`; without it the script uses the filed one.
 When the read is ambiguous - you cannot tell whether it reproduces without running it - treat it as real and route it by the bars: a wrongly-closed defect costs more than a routed one.
 
 ### 3. Apply each verdict
@@ -76,7 +76,7 @@ One call per finding, and the evidence is not optional - a closed finding must s
 bin/fm-triage-findings.sh apply <id> --verdict fixed    --evidence "<what makes it already-fixed, with file:line>"
 bin/fm-triage-findings.sh apply <id> --verdict obsolete --evidence "<what makes it moot>"
 bin/fm-triage-findings.sh apply <id> --verdict duplicate --duplicate-of <other-id> --evidence "<why they are the same defect>"
-bin/fm-triage-findings.sh apply <id> --verdict real-urgent    --evidence "<the line and the failure, and why it is urgent>"
+bin/fm-triage-findings.sh apply <id> --verdict real-urgent    --evidence "<the line and the failure, and why it is urgent>" --severity <S0|S1|S2>
 bin/fm-triage-findings.sh apply <id> --verdict later          --evidence "<the line and the failure>" [--question "<any real question>"]
 bin/fm-triage-findings.sh apply <id> --verdict roadmap        --evidence "<why it is more than one card>"
 bin/fm-triage-findings.sh apply <id> --verdict needs-decision --evidence "<what you verified>" --question "<the exact call the captain must make>"
@@ -90,7 +90,7 @@ Do not re-apply from a saved id list: a re-apply is a no-op only while the findi
 `apply --verdict real-urgent` scans the finding's own text for anything destructive, irreversible, or security-sensitive - privilege, secrets, history rewrites, data deletion, production deploys - and on a match it escalates to the captain instead of dispatching, whatever your verdict.
 So you verify honestly and let the floor catch the dangerous ones; you do not have to hand-hold them, and you cannot override it by calling something real-urgent.
 When you see `escalated:` on a `real-urgent` verdict, that is the floor doing its job.
-The script also applies `real-urgent` on an S3 finding as `later`, so the filed severity tag still caps it.
+The script also applies `real-urgent` on an S3 finding as `later`.
 
 ### 4. Loop, then report the split
 
