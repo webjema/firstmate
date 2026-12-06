@@ -79,6 +79,10 @@
 #                              the tmp root is dead; raise it to keep them longer
 #   FM_DISK_TMP_ROOT           default /tmp  where the cdk sweep looks
 #   FM_TREEHOUSE_ROOT          default ~/.treehouse
+#   FM_DISK_PROJECTS_DIR       default $FM_HOME/projects; the clones whose worktrees
+#                              outside the treehouse root the worktree sweep checks
+#   FM_DISK_WT_AGE_DAYS        default 2     a project worktree with any file newer
+#                              than this many days stays
 #
 # Prints one "DISK_GUARD: ..." line per action plus a summary. Silent when the disk
 # is healthy unless --verbose.
@@ -101,6 +105,8 @@ NPM_WARN_AGE_DAYS="${FM_DISK_NPM_WARN_AGE_DAYS:-7}"
 NPM_CRIT_AGE_DAYS="${FM_DISK_NPM_CRITICAL_AGE_DAYS:-1}"
 DISK_TMP="${FM_DISK_TMP_ROOT:-/tmp}"
 TREEHOUSE_ROOT="${FM_TREEHOUSE_ROOT:-$HOME/.treehouse}"
+PROJECTS_DIR="${FM_DISK_PROJECTS_DIR:-${FM_HOME:-$FM_ROOT}/projects}"
+WT_AGE_DAYS="${FM_DISK_WT_AGE_DAYS:-2}"
 DRY_RUN="${FM_DISK_DRY_RUN:-0}"
 VERBOSE=0
 REPORT_ONLY=0
@@ -124,7 +130,7 @@ case "$FORCED_TIER" in
   ''|ok|warn|critical) ;;
   *) die "--tier must be ok, warn, or critical, got '$FORCED_TIER'" ;;
 esac
-for v in WARN_FREE_GB CRIT_FREE_GB WARN_USED_PCT CRIT_USED_PCT NPM_WARN_AGE_DAYS NPM_CRIT_AGE_DAYS; do
+for v in WARN_FREE_GB CRIT_FREE_GB WARN_USED_PCT CRIT_USED_PCT NPM_WARN_AGE_DAYS NPM_CRIT_AGE_DAYS WT_AGE_DAYS; do
   case "${!v}" in
     ''|*[!0-9]*) die "$v must be a non-negative integer, got '${!v}'" ;;
   esac
@@ -408,19 +414,54 @@ LEASED_LANDED=0
 LEASED_LANDED_KB=0
 LEASED_LANDED_PATHS=""
 
+# owner_is_live <pid> <started-at-ms>: treehouse v2 records a lease as owner_pid plus
+# owner_started_at (epoch ms), with no .leased flag. The pid holds the slot while it
+# runs. A start time that differs by more than 2s means the pid was reused by an
+# unrelated process, so the owner is gone. A start time that cannot be read keeps
+# the running pid as the owner (fail closed). ps -p, not kill -0: kill -0 fails with
+# EPERM on another user's process and would read a live owner as dead.
+owner_is_live() {  # <pid> <started-at-ms or empty>
+  local pid=$1 want=$2 btime ticks hz have
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  ps -p "$pid" >/dev/null 2>&1 || return 1
+  case "$want" in ''|*[!0-9]*) return 0 ;; esac
+  btime=$(awk '/^btime /{print $2}' /proc/stat 2>/dev/null)
+  # Field 22 of /proc/<pid>/stat; strip "pid (comm) " first because comm may hold spaces.
+  ticks=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+  hz=$(getconf CLK_TCK 2>/dev/null)
+  case "$btime$ticks$hz" in ''|*[!0-9]*) return 0 ;; esac
+  [ -n "$btime" ] && [ -n "$ticks" ] && [ -n "$hz" ] || return 0
+  have=$(( btime * 1000 + ticks * 1000 / hz ))
+  [ $(( have > want ? have - want : want - have )) -le 2000 ]
+}
+
+# lease_owner <pool-state-json> <worktree-path>: prints the slot's owner_pid when that
+# owner is live, else nothing.
+lease_owner() {  # <state-json> <path>
+  local state=$1 path=$2 owner
+  [ -f "$state" ] && command -v jq >/dev/null 2>&1 || return 0
+  owner=$(jq -r --arg p "$path" '.worktrees[]? | select(.path==$p) | "\(.owner_pid // "") \(.owner_started_at // "")"' "$state" 2>/dev/null) || return 0
+  # shellcheck disable=SC2086  # deliberate split of "pid started_at"
+  set -- $owner
+  if owner_is_live "${1:-}" "${2:-}"; then printf '%s\n' "$1"; fi
+}
+
+# lease_state_readable <pool-state-json> <worktree-path>: the state has an entry for it.
+lease_state_readable() {  # <state-json> <path>
+  [ -f "$1" ] && command -v jq >/dev/null 2>&1 || return 1
+  jq -e --arg p "$2" 'any(.worktrees[]?; .path == $p)' "$1" >/dev/null 2>&1
+}
+
 # lease_is_free <pool-state-json> <worktree-path>: true only when the state file
 # says, unambiguously, that nothing holds this worktree. Anything else - the file
 # missing, jq missing, the entry absent, a live owner_pid - reads as HELD.
 lease_is_free() {  # <state-json> <path>
-  local state=$1 path=$2 leased owner
+  local state=$1 path=$2 leased
   [ -f "$state" ] || return 1
   command -v jq >/dev/null 2>&1 || return 1
   leased=$(jq -r --arg p "$path" '.worktrees[]? | select(.path==$p) | (.leased // false) | tostring' "$state" 2>/dev/null) || return 1
   [ "$leased" = "false" ] || return 1
-  owner=$(jq -r --arg p "$path" '.worktrees[]? | select(.path==$p) | (.owner_pid // empty) | tostring' "$state" 2>/dev/null) || return 1
-  # An owner pid that is still running holds the slot even without a lease flag.
-  if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then return 1; fi
-  return 0
+  [ -z "$(lease_owner "$state" "$path")" ]
 }
 
 # wt_is_landed <dir>: the three-check audit above. Silent; the answer is the status.
@@ -446,7 +487,7 @@ wt_is_landed() {  # <repo-dir>
 }
 
 sweep_treehouse() {  # <allow-destroy 0|1>
-  local allow_destroy=$1 pool state slot repo kb
+  local allow_destroy=$1 pool state slot repo kb owner
 
   # Pass A: treehouse's own definition of disposable.
   if command -v treehouse >/dev/null 2>&1; then
@@ -467,7 +508,16 @@ sweep_treehouse() {  # <allow-destroy 0|1>
     for slot in "$pool"*/; do
       [ -d "$slot" ] || continue
       for repo in "$slot"*/; do
-        [ -d "$repo/.git" ] || [ -f "$repo/.git" ] || continue
+        [ -d "$repo" ] || continue
+        if ! [ -d "$repo/.git" ] && ! [ -f "$repo/.git" ]; then
+          # Orphan slot: the worktree is gone but the directory stays, and no git
+          # command can see it. Report only - nothing deletes a treehouse worktree
+          # automatically. This line must never match the watcher's holdback grep.
+          case "$(basename "$slot")" in *[!0-9]*) continue ;; esac
+          kb=$(du -sk "$repo" 2>/dev/null | cut -f1); kb=${kb:-0}
+          say "orphan treehouse slot ${slot%/} (~$(( kb / 1024 ))M) has no worktree (no .git); rebuild or destroy it yourself"
+          continue
+        fi
         repo=${repo%/}
         wt_is_landed "$repo" || continue
         kb=$(du -sk "$repo" 2>/dev/null | cut -f1); kb=${kb:-0}
@@ -494,15 +544,200 @@ sweep_treehouse() {  # <allow-destroy 0|1>
           fi
           RECLAIMED_KB=$(( RECLAIMED_KB + kb ))
           ACTIONS=$(( ACTIONS + 1 ))
+        elif owner=$(lease_owner "$state" "$repo") && [ -n "$owner" ]; then
+          # A live owner is a working crew. No release command and no escalation:
+          # copying one would destroy that crew's slot.
+          say "landed worktree $repo (~$(( kb / 1024 ))M) is held by live owner pid $owner; it stays"
         else
-          # Held by a crew. Measured, named, never touched.
+          # Held, but no live owner is visible. Measured, named, never touched.
           LEASED_LANDED=$(( LEASED_LANDED + 1 ))
           LEASED_LANDED_KB=$(( LEASED_LANDED_KB + kb ))
-          LEASED_LANDED_PATHS="$LEASED_LANDED_PATHS $repo"
+          # A release command only where the state was read and showed no live owner.
+          # An unreadable state may hide one, so that slot is counted but gets no command.
+          if lease_state_readable "$state" "$repo"; then
+            LEASED_LANDED_PATHS="$LEASED_LANDED_PATHS $repo"
+          fi
         fi
       done
     done
   done
+}
+
+# ---------------------------------------------------------------------------
+# Sweep 5: landed worktrees of project clones that live outside the treehouse root
+# (/tmp/<repo>-*, ~/worktrees/*, projects/*-wt-*, .claude/worktrees/*). Nothing else
+# owns them; on 2026-12-06 they held ~28G here. A tree goes only when every check
+# passes, and any check that cannot run keeps it:
+#   no process has it as cwd, an open fd, or in its environment
+#   wt_is_landed (named branch, nothing unpushed, clean, merged PR)
+#   no file in it is newer than FM_DISK_WT_AGE_DAYS
+# Removal is plain `git worktree remove`, never --force, so git's own refusal of a
+# dirty or locked tree has the last word. It runs at every tier that runs.
+# ---------------------------------------------------------------------------
+
+# collect_proc_refs <out-file>: every path this user's processes hold as cwd, an open
+# fd target, or an environment value, one per line. Fails when /proc cannot answer,
+# which keeps every tree.
+collect_proc_refs() {  # <out-file>
+  local out=$1 p n=0
+  [ -d /proc/self/fd ] || return 1
+  : > "$out" || return 1
+  for p in /proc/[0-9]*; do
+    [ -r "$p/environ" ] || continue
+    n=$(( n + 1 ))
+    {
+      readlink "$p/cwd" 2>/dev/null
+      find "$p/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null
+      tr '\0' '\n' 2>/dev/null < "$p/environ"
+      echo
+    } >> "$out"
+  done
+  [ "$n" -gt 0 ]
+}
+
+# path_is_referenced <refs-file> <dir>: a line holding <dir> followed by "/", ":" or
+# the end of the line (cwd, fd target, PWD=..., a PATH entry).
+path_is_referenced() {  # <refs-file> <dir>
+  awk -v p="$2" 'index($0, p "/") || index($0, p ":") || (length($0) >= length(p) && substr($0, length($0) - length(p) + 1) == p) { f = 1; exit } END { exit !f }' "$1"
+}
+
+# Branches that are a long-lived checkout, never a finished task: a deploy tree on
+# origin/release passes every other check below and must still stay.
+WT_KEEP_BRANCHES="${FM_DISK_WT_KEEP_BRANCHES-main master release develop staging production}"
+
+# on_long_lived_branch <worktree>: the local branch, its upstream, or a detached HEAD
+# at the tip of origin/<name> names a long-lived branch or origin's default branch.
+on_long_lived_branch() {  # <worktree>
+  local wt=$1 branch up head origin_head b tip
+  branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
+  up=$(git -C "$wt" rev-parse --abbrev-ref '@{u}' 2>/dev/null)
+  head=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || return 0
+  origin_head=$(git -C "$wt" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)
+  origin_head=${origin_head#origin/}
+  for b in $WT_KEEP_BRANCHES "$origin_head"; do
+    [ -n "$b" ] || continue
+    [ "$branch" = "$b" ] && return 0
+    # A task branch cut from origin/<default> tracks it by default; that alone is not a deploy tree.
+    [ "${up#*/}" = "$b" ] && [ "$b" != "$origin_head" ] && return 0
+    tip=$(git -C "$wt" rev-parse --verify --quiet "refs/remotes/origin/$b" 2>/dev/null)
+    [ -n "$tip" ] && [ "$tip" = "$head" ] && return 0
+  done
+  return 1
+}
+
+# Ignored paths a build or install recreates (a gitignored lockfile is install output). Any other ignored file (.env, local
+# config, data) exists only on this disk, and git worktree remove deletes it silently.
+WT_REGENERABLE='(^|/)(node_modules|dist|build|out|coverage|target|\.next|\.turbo|\.cache|\.vite|cdk\.out|__pycache__|\.pytest_cache|\.venv)/?$|storybook-static|\.tsbuildinfo$|(^|/)package-lock\.json$'
+
+# clone_worktree_verdict <refs-file> <worktree>: returns 0 when the tree may go, and
+# sets KEEP_REASON when it stays.
+KEEP_REASON=
+clone_worktree_verdict() {  # <refs-file> <worktree>
+  local refs=$1 wt=$2 st recent
+  KEEP_REASON="missing"
+  [ -d "$wt" ] || return 1
+  KEEP_REASON="in use by a process"
+  path_is_referenced "$refs" "$wt" && return 1
+  # Tool state (~/.cache, pipeline dirs): those trees have an owner that reuses them.
+  KEEP_REASON="owned by a tool under ~/."
+  case "$wt" in "$HOME"/.*/*) return 1 ;; esac
+  KEEP_REASON="on a long-lived branch"
+  on_long_lived_branch "$wt" && return 1
+  KEEP_REASON="status probe failed"
+  st=$(git -C "$wt" status --porcelain --untracked-files=normal --ignored=traditional 2>/dev/null) || return 1
+  KEEP_REASON="uncommitted or untracked changes"
+  printf '%s\n' "$st" | grep -q '^[^!]' && return 1
+  KEEP_REASON="ignored files that are not build output"
+  printf '%s\n' "$st" | sed -n 's/^!! //p' | grep -qvE "$WT_REGENERABLE" && return 1
+  # Landed as teardown reads it: HEAD is on an origin branch, or wt_is_landed proves
+  # a merged PR. Pass B cannot use the first rule, because the warm treehouse pool
+  # sits at origin's HEAD.
+  KEEP_REASON="HEAD not on an origin branch and no merged PR"
+  [ -n "$(git -C "$wt" for-each-ref --contains HEAD --count=1 refs/remotes/origin 2>/dev/null)" ] ||
+    wt_is_landed "$wt" || return 1
+  # Last, because it walks the whole tree. find exits non-zero on any unreadable
+  # entry, and that keeps the tree.
+  KEEP_REASON="age probe failed"
+  recent=$(find "$wt" -xdev -mmin "-$(( WT_AGE_DAYS * 1440 ))" -print -quit 2>/dev/null) || return 1
+  KEEP_REASON="touched within ${WT_AGE_DAYS}d"
+  [ -z "$recent" ]
+}
+
+# remove_clone_worktree <main> <worktree> <refs-file>: takes a fresh process snapshot
+# first, because the verdict's probes are slow and a shell may have entered since.
+remove_clone_worktree() {  # <main> <worktree> <refs-file>
+  local main=$1 wt=$2 refs=$3 kb
+  kb=$(du -sk "$wt" 2>/dev/null | cut -f1); kb=${kb:-0}
+  if [ "$DRY_RUN" = 1 ] || [ "$REPORT_ONLY" = 1 ]; then
+    say "would remove landed project worktree $wt (~$(( kb / 1024 ))M)"
+    RECLAIMED_KB=$(( RECLAIMED_KB + kb ))
+    return 1
+  fi
+  if ! collect_proc_refs "$refs" || path_is_referenced "$refs" "$wt"; then
+    say "kept project worktree $wt (in use by a process)"
+    return 1
+  fi
+  git -C "$main" worktree remove "$wt" >/dev/null 2>&1 || true
+  if [ -d "$wt" ]; then
+    say "could not remove landed project worktree $wt (git declined; it stays)"
+    return 1
+  fi
+  say "removed landed project worktree $wt (~$(( kb / 1024 ))M)"
+  RECLAIMED_KB=$(( RECLAIMED_KB + kb ))
+  return 0
+}
+
+sweep_clone_worktrees() {
+  local clone clone_real main th_real refs seen="" rec wt locked removed skip
+  [ -d "$PROJECTS_DIR" ] || return 0
+  th_real=$(cd "$TREEHOUSE_ROOT" 2>/dev/null && pwd -P) || th_real=$TREEHOUSE_ROOT
+  refs=$(mktemp "${TMPDIR:-/tmp}/fm-disk-guard-refs.XXXXXX") || return 0
+  if ! collect_proc_refs "$refs"; then
+    say "cannot read process references from /proc; keeping every project worktree"
+    rm -f "$refs"
+    return 0
+  fi
+  for clone in "$PROJECTS_DIR"/*/; do
+    # Only a real clone: one whose main worktree is itself. A projects/ entry that is
+    # a linked worktree of a repo elsewhere would widen the sweep to that repo's trees.
+    clone_real=$(cd "$clone" 2>/dev/null && pwd -P) || continue
+    main=$(git -C "$clone" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+    [ -n "$main" ] && [ "$main" = "$clone_real" ] || continue
+    case "$main" in "$TREEHOUSE_ROOT"/*|"$th_real"/*) continue ;; esac
+    printf '%s\n' "$seen" | grep -qxF -- "$main" && continue
+    seen=$(printf '%s\n%s' "$seen" "$main")
+    removed=0
+    wt="" locked=0
+    # -z: NUL after each field, an empty field after each entry; paths may hold newlines.
+    while IFS= read -r -d '' rec; do
+      case "$rec" in
+        "worktree "*) wt=${rec#worktree }; locked=0; continue ;;
+        locked|"locked "*|prunable|"prunable "*|bare) locked=1; continue ;;
+        '') ;;
+        *) continue ;;
+      esac
+      if [ -n "$wt" ] && [ "$wt" != "$main" ] && [ "$locked" = 0 ]; then
+        case "$wt" in
+          "$TREEHOUSE_ROOT"/*|"$th_real"/*) skip=1 ;;
+          "${PROJECTS_DIR%/}"/*/*) skip=0 ;;
+          # A tree directly under projects/ is a project slot of its own, never a task tree.
+          "${PROJECTS_DIR%/}"/*) skip=1 ;;
+          *) skip=0 ;;
+        esac
+        if [ "$skip" = 1 ]; then
+          :
+        elif clone_worktree_verdict "$refs" "$wt"; then
+          remove_clone_worktree "$main" "$wt" "$refs" && removed=1
+          ACTIONS=$(( ACTIONS + 1 ))
+        elif [ "$VERBOSE" = 1 ] || [ "$DRY_RUN" = 1 ] || [ "$REPORT_ONLY" = 1 ]; then
+          say "kept project worktree $wt ($KEEP_REASON)"
+        fi
+      fi
+      wt="" locked=0
+    done < <(git -C "$main" worktree list --porcelain -z 2>/dev/null)
+    [ "$removed" = 1 ] && git -C "$main" worktree prune >/dev/null 2>&1
+  done
+  rm -f "$refs"
 }
 
 # ---------------------------------------------------------------------------
@@ -555,8 +790,11 @@ if [ "$LEASED_LANDED" -gt 0 ]; then
   # actor who may release it is the user. Give them the number and the command.
   say "$LEASED_LANDED landed worktree(s) holding ~$(( LEASED_LANDED_KB / 1024 ))M are LEASED and were not touched."
   # shellcheck disable=SC2086  # deliberate word-split: LEASED_LANDED_PATHS is a space-separated path list built above.
-  say "a lease is a crew's claim; release them yourself with:$(printf ' treehouse destroy %s --yes --include-leased --include-unlanded;' $LEASED_LANDED_PATHS)"
+  [ -n "$LEASED_LANDED_PATHS" ] && say "a lease is a crew's claim; release them yourself with:$(printf ' treehouse destroy %s --yes --include-leased --include-unlanded;' $LEASED_LANDED_PATHS)"
 fi
+
+# Last: it is the slowest sweep, and the watcher's timeout must not cut the escalation above.
+case "$TIER" in warn|critical) sweep_clone_worktrees ;; esac
 
 if measure "$MEASURE_PATH"; then
   say "done - $ACTIONS action(s), ~$(( RECLAIMED_KB / 1024 ))M identified, now $(gb "$FREE_KB")G free (${USED_PCT}% used)"

@@ -46,6 +46,8 @@ TMP_ROOT=$(fm_test_tmproot fm-disk-guard-tests)
 # need staging dirs to act on override it with their own root.
 export FM_DISK_TMP_ROOT="$TMP_ROOT/tmp-sandbox"
 mkdir -p "$FM_DISK_TMP_ROOT"
+# Same reason for the project worktree sweep: unsandboxed, it acts on the real clones.
+export FM_DISK_PROJECTS_DIR="$TMP_ROOT/projects-sandbox"
 
 # Put a stub `df` first on PATH that reports fixed numbers, so a test can place the
 # box at any occupancy without a real filesystem of that size. The POSIX -Pk layout
@@ -208,6 +210,69 @@ test_unleased_landed_worktree_is_destroyed_at_critical() {
   grep -q "destroy $victim" "$tools/treehouse.log" ||
     fail "treehouse destroy was not invoked for an unleased landed worktree"
   pass "an unleased landed worktree is destroyed at the critical tier"
+}
+
+test_live_owner_pid_counts_as_leased() {
+  local th tools out victim pid started
+  th=$(make_treehouse liveowner false)
+  tools=$(make_tool_stubs liveowner)
+  victim="$th/proj-abc123/1/proj"
+  sleep 300 &
+  pid=$!
+  started=$(date -d "$(ps -o lstart= -p "$pid")" +%s%3N)
+  cat > "$th/proj-abc123/treehouse-state.json" <<JSON
+{"worktrees":[{"name":"1","path":"$victim","owner_pid":$pid,"owner_started_at":$started}]}
+JSON
+  out=$(FM_TREEHOUSE_ROOT="$th" FM_DISK_CACHES='' FM_DISK_PROJECTS_DIR="$TMP_ROOT/none" PATH="$tools:$PATH" \
+        "$GUARD" --tier critical 2>&1)
+  kill "$pid" 2>/dev/null
+  [ -d "$victim" ] || fail "a worktree with a live owner_pid was destroyed"
+  grep -q "destroy $victim" "$tools/treehouse.log" 2>/dev/null &&
+    fail "treehouse destroy was invoked on a live owner's worktree"
+  case "$out" in *--include-leased*) fail "the report printed --include-leased for a live owner" ;; esac
+  pass "a live owner_pid counts as leased and gets no release command"
+}
+
+# A clone with three linked worktrees, all idle for 5 days: one landed, one with an
+# unpushed commit, one on the long-lived release branch. Echoes the projects dir.
+make_clone_worktrees() {  # <name>
+  local name=$1 base clone remote b
+  base="$TMP_ROOT/$name"
+  clone="$base/projects/proj"
+  remote="$base/remote.git"
+  git init --quiet --bare "$remote"
+  git init --quiet "$clone"
+  git -C "$clone" config user.email t@example.com
+  git -C "$clone" config user.name test
+  git -C "$clone" config commit.gpgsign false
+  echo base > "$clone/f"
+  git -C "$clone" add f
+  git -C "$clone" commit --quiet -m base
+  git -C "$clone" branch -M main
+  git -C "$clone" remote add origin "$remote"
+  git -C "$clone" push --quiet -u origin main
+  for b in landed unlanded release; do
+    git -C "$clone" worktree add --quiet -b "$b" "$base/wt-$b" main
+    echo "$b" > "$base/wt-$b/f"
+    git -C "$base/wt-$b" commit --quiet -am "$b work"
+  done
+  git -C "$base/wt-landed" push --quiet -u origin landed
+  git -C "$base/wt-release" push --quiet -u origin release
+  find "$base"/wt-* -exec touch -h -d '5 days ago' {} +
+  printf '%s\n' "$base/projects"
+}
+
+test_clone_worktree_sweep_keeps_unlanded_and_release() {
+  local projects tools out base
+  projects=$(make_clone_worktrees clonewt)
+  base=$(dirname "$projects")
+  tools=$(make_tool_stubs clonewt)
+  out=$(FM_TREEHOUSE_ROOT="$TMP_ROOT/none" FM_DISK_CACHES='' FM_DISK_PROJECTS_DIR="$projects" PATH="$tools:$PATH" \
+        "$GUARD" --tier critical 2>&1)
+  [ -d "$base/wt-landed" ] && fail "the landed idle worktree was not removed: $out"
+  [ -d "$base/wt-unlanded" ] || fail "a worktree with an unpushed commit was removed"
+  [ -d "$base/wt-release" ] || fail "a worktree on the release branch was removed"
+  pass "the project worktree sweep removes a landed tree and keeps unlanded and release trees"
 }
 
 test_unreadable_lease_state_reads_as_held() {
@@ -377,6 +442,8 @@ test_report_only_and_dry_run_delete_nothing
 test_leased_worktree_is_reported_never_destroyed
 test_unleased_landed_worktree_is_destroyed_at_critical
 test_unreadable_lease_state_reads_as_held
+test_live_owner_pid_counts_as_leased
+test_clone_worktree_sweep_keeps_unlanded_and_release
 test_scratch_window_not_tightened_without_a_liveness_probe
 test_cache_families_are_gated
 test_cdk_staging_dirs_older_than_the_window_are_swept
