@@ -251,13 +251,18 @@ make_clone_worktrees() {  # <name>
   git -C "$clone" branch -M main
   git -C "$clone" remote add origin "$remote"
   git -C "$clone" push --quiet -u origin main
-  for b in landed unlanded release; do
+  echo '.env' >> "$clone/.git/info/exclude"
+  echo shared > "$clone/.env"
+  for b in landed unlanded release secret; do
     git -C "$clone" worktree add --quiet -b "$b" "$base/wt-$b" main
     echo "$b" > "$base/wt-$b/f"
     git -C "$base/wt-$b" commit --quiet -am "$b work"
   done
   git -C "$base/wt-landed" push --quiet -u origin landed
   git -C "$base/wt-release" push --quiet -u origin release
+  git -C "$base/wt-secret" push --quiet -u origin secret
+  cp "$clone/.env" "$base/wt-landed/.env"
+  echo unique > "$base/wt-secret/.env"
   find "$base"/wt-* -exec touch -h -d '5 days ago' {} +
   printf '%s\n' "$base/projects"
 }
@@ -272,7 +277,8 @@ test_clone_worktree_sweep_keeps_unlanded_and_release() {
   [ -d "$base/wt-landed" ] && fail "the landed idle worktree was not removed: $out"
   [ -d "$base/wt-unlanded" ] || fail "a worktree with an unpushed commit was removed"
   [ -d "$base/wt-release" ] || fail "a worktree on the release branch was removed"
-  pass "the project worktree sweep removes a landed tree and keeps unlanded and release trees"
+  [ -f "$base/wt-secret/.env" ] || fail "a worktree with an ignored file found nowhere else was removed"
+  pass "the project worktree sweep removes a landed tree and keeps unlanded, release and unique-ignored-file trees"
 }
 
 test_unreadable_lease_state_reads_as_held() {
